@@ -34,6 +34,13 @@ Usage:
   preview-ctl status <app> <pr>
   preview-ctl reap [days]
   preview-ctl add-app <app>
+  preview-ctl env set <app> <pr> <KEY[=VALUE]> [VALUE] [--no-reload] [--force]
+  preview-ctl env unset <app> <pr> <KEY> [--no-reload]
+  preview-ctl env list <app> <pr> [--reveal]
+  preview-ctl env clear <app> <pr> [--no-reload]
+  preview-ctl env set-app <app> <KEY[=VALUE]> [VALUE] [--no-reload] [--force]
+  preview-ctl env unset-app <app> <KEY> [--no-reload]
+  preview-ctl env list-app <app> [--reveal]
 EOF
 }
 
@@ -63,6 +70,134 @@ validate_app_name() {
 validate_pr_number() {
     local pr="$1"
     [[ "$pr" =~ ^[0-9]{1,6}$ ]] && (( 10#$pr > 0 )) || die "Invalid PR number '$pr' (must be positive integer)."
+}
+
+validate_env_key() {
+    local key="$1"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Invalid env variable name '${key}' (allowed: [A-Za-z_][A-Za-z0-9_]*)."
+}
+
+is_protected_env_key() {
+    local key="$1"
+    case "$key" in
+        HOST|PORT|ORIGIN|DATABASE_IP|DATABASE_PORT|DATABASE_USER|DATABASE_PASSWORD|DATABASE_NAME|DATABASE_URL)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+env_override_file_for() {
+    local instance="$1"
+    printf '%s/%s.env.override' "$STATE_DIR" "$instance"
+}
+
+format_env_line() {
+    local key="$1"
+    local val="$2"
+    if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+        die "Env value for '${key}' cannot contain newline or carriage-return characters."
+    fi
+    if [[ -z "$val" ]]; then
+        printf '%s=' "$key"
+    elif [[ "$val" =~ ^[A-Za-z0-9_./:@+-]+$ ]]; then
+        printf '%s=%s' "$key" "$val"
+    elif [[ "$val" != *"'"* ]]; then
+        printf "%s='%s'" "$key" "$val"
+    else
+        local escaped="$val"
+        escaped="${escaped//\\/\\\\}"
+        escaped="${escaped//\"/\\\"}"
+        escaped="${escaped//\$/\\\$}"
+        escaped="${escaped//\`/\\\`}"
+        printf '%s="%s"' "$key" "$escaped"
+    fi
+}
+
+upsert_env_file() {
+    local file_path="$1"
+    local key="$2"
+    local formatted_line="$3"
+    local mode="${4:-0600}"
+
+    local dir tmp found="false"
+    dir="$(dirname "$file_path")"
+    mkdir -p "$dir"
+    tmp="$(mktemp "${dir}/.env.XXXXXX")"
+
+    if [[ -f "$file_path" ]]; then
+        local line
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}= ]]; then
+                if [[ "$found" == "false" ]]; then
+                    printf '%s\n' "$formatted_line" >> "$tmp"
+                    found="true"
+                fi
+            else
+                printf '%s\n' "$line" >> "$tmp"
+            fi
+        done < "$file_path"
+    fi
+
+    if [[ "$found" == "false" ]]; then
+        printf '%s\n' "$formatted_line" >> "$tmp"
+    fi
+
+    chmod "$mode" "$tmp"
+    mv "$tmp" "$file_path"
+}
+
+delete_env_key() {
+    local file_path="$1"
+    local key="$2"
+    local mode="${3:-0600}"
+
+    [[ -f "$file_path" ]] || return 1
+
+    local dir tmp removed="false"
+    dir="$(dirname "$file_path")"
+    tmp="$(mktemp "${dir}/.env.XXXXXX")"
+
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${key}= ]]; then
+            removed="true"
+        else
+            printf '%s\n' "$line" >> "$tmp"
+        fi
+    done < "$file_path"
+
+    if [[ "$removed" != "true" ]]; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    chmod "$mode" "$tmp"
+    mv "$tmp" "$file_path"
+    return 0
+}
+
+print_env_file() {
+    local file_path="$1"
+    local reveal="${2:-false}"
+
+    local line key raw_val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            key="${BASH_REMATCH[2]}"
+            raw_val="${BASH_REMATCH[3]}"
+            if [[ "$reveal" == "true" ]]; then
+                printf '%s=%s\n' "$key" "$raw_val"
+            elif [[ -z "$raw_val" || "$raw_val" == '""' || "$raw_val" == "''" ]]; then
+                printf '%s=\n' "$key"
+            else
+                printf '%s=********\n' "$key"
+            fi
+        fi
+    done < "$file_path"
 }
 
 load_app_config() {
@@ -237,6 +372,7 @@ render_env_file() {
     local db_user="$6"
     local db_pass="$7"
     local app_secret="$8"
+    local override_path="${9:-}"
 
     local origin="https://${hostname}"
     local db_url="mysql://${db_user}:${db_pass}@127.0.0.1:3306/${db_name}"
@@ -254,11 +390,65 @@ render_env_file() {
     content="${content//\{\{DB_URL\}\}/$db_url}"
     content="${content//\{\{APP_SECRET\}\}/$app_secret}"
 
-    printf '%s\n' "$content" > "$out_path"
-    chmod 0600 "$out_path"
-    if [[ "$TEST_MODE" != "1" ]]; then
-        chown "${PREVIEW_USER}:${PREVIEW_USER}" "$out_path"
+    local out_dir tmp
+    out_dir="$(dirname "$out_path")"
+    mkdir -p "$out_dir"
+    tmp="$(mktemp "${out_dir}/.env.XXXXXX")"
+    printf '%s\n' "$content" > "$tmp"
+
+    if [[ -n "$override_path" && -f "$override_path" && -s "$override_path" ]]; then
+        local -A overrides=()
+        local -a override_order=()
+        local line key
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+            if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+                key="${BASH_REMATCH[2]}"
+                if [[ -z "${overrides[$key]+x}" ]]; then
+                    override_order+=("$key")
+                fi
+                overrides["$key"]="$line"
+            fi
+        done < "$override_path"
+
+        if [[ "${#override_order[@]}" -gt 0 ]]; then
+            local -A applied=()
+            local merged_tmp
+            merged_tmp="$(mktemp "${out_dir}/.env.merge.XXXXXX")"
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+                    key="${BASH_REMATCH[2]}"
+                    if [[ -n "${overrides[$key]+x}" ]]; then
+                        if [[ -z "${applied[$key]+x}" ]]; then
+                            printf '%s\n' "${overrides[$key]}" >> "$merged_tmp"
+                            applied["$key"]="1"
+                        fi
+                        continue
+                    fi
+                fi
+                printf '%s\n' "$line" >> "$merged_tmp"
+            done < "$tmp"
+
+            local appended_header="false"
+            for key in "${override_order[@]}"; do
+                if [[ -z "${applied[$key]+x}" ]]; then
+                    if [[ "$appended_header" == "false" ]]; then
+                        printf '\n# --- PR env overrides ---\n' >> "$merged_tmp"
+                        appended_header="true"
+                    fi
+                    printf '%s\n' "${overrides[$key]}" >> "$merged_tmp"
+                fi
+            done
+
+            mv "$merged_tmp" "$tmp"
+        fi
     fi
+
+    chmod 0600 "$tmp"
+    if [[ "$TEST_MODE" != "1" ]]; then
+        chown "${PREVIEW_USER}:${PREVIEW_USER}" "$tmp"
+    fi
+    mv "$tmp" "$out_path"
 }
 
 render_nginx_site() {
@@ -425,13 +615,14 @@ cmd_deploy() {
         esac
     fi
 
-    local instance hostname db_name db_user target_dir cred_file
+    local instance hostname db_name db_user target_dir cred_file override_file
     instance="$(instance_name "$app" "$pr")"
     hostname="$(preview_hostname "$app" "$pr")"
     db_name="$(db_name_for "$app" "$pr")"
     db_user="$(db_user_for "$app" "$pr")"
     target_dir="${PREVIEWS_ROOT}/${instance}"
     cred_file="${STATE_DIR}/${instance}.creds"
+    override_file="$(env_override_file_for "$instance")"
 
     acquire_lock
 
@@ -480,7 +671,7 @@ EOF
     fi
 
     render_env_file "${APPS_DIR}/${app}.env.tmpl" "${target_dir}/.env" \
-        "$port" "$hostname" "$db_name" "$db_user" "$db_pass" "$app_secret"
+        "$port" "$hostname" "$db_name" "$db_user" "$db_pass" "$app_secret" "$override_file"
 
     if [[ -f "${target_dir}/package.json" ]]; then
         log_info "Installing dependencies with pnpm..."
@@ -519,13 +710,14 @@ cmd_destroy() {
     validate_app_name "$app"
     validate_pr_number "$pr"
 
-    local instance db_name db_user target_dir nginx_conf cred_file
+    local instance db_name db_user target_dir nginx_conf cred_file override_file
     instance="$(instance_name "$app" "$pr")"
     db_name="$(db_name_for "$app" "$pr")"
     db_user="$(db_user_for "$app" "$pr")"
     target_dir="${PREVIEWS_ROOT}/${instance}"
     nginx_conf="${NGINX_PREVIEWS_DIR}/${instance}.conf"
     cred_file="${STATE_DIR}/${instance}.creds"
+    override_file="$(env_override_file_for "$instance")"
 
     acquire_lock
 
@@ -544,7 +736,7 @@ cmd_destroy() {
     fi
 
     drop_database "$db_name" "$db_user"
-    rm -rf "$target_dir" "$cred_file"
+    rm -rf "$target_dir" "$cred_file" "$override_file"
     release_port "$instance"
     remove_deployment_record "$instance"
 
@@ -667,6 +859,349 @@ EOF
     log_info "Registered app '${app}' at ${APPS_DIR}/${app}.conf"
 }
 
+reapply_instance_env() {
+    local app="$1"
+    local pr="$2"
+    local reload="${3:-true}"
+
+    local instance target_dir cred_file dep_file override_file
+    instance="$(instance_name "$app" "$pr")"
+    target_dir="${PREVIEWS_ROOT}/${instance}"
+    cred_file="${STATE_DIR}/${instance}.creds"
+    dep_file="${STATE_DIR}/deployments.json"
+    override_file="$(env_override_file_for "$instance")"
+
+    if [[ ! -f "$dep_file" ]] || ! jq -e --arg inst "$instance" 'has($inst)' "$dep_file" >/dev/null 2>&1; then
+        return 1
+    fi
+    if [[ ! -d "$target_dir" || ! -f "$cred_file" ]]; then
+        return 1
+    fi
+
+    local port hostname db_name db_user db_pass app_secret
+    port="$(jq -r --arg inst "$instance" '.[$inst].port' "$dep_file")"
+    hostname="$(jq -r --arg inst "$instance" '.[$inst].hostname' "$dep_file")"
+    db_name="$(jq -r --arg inst "$instance" '.[$inst].db_name' "$dep_file")"
+    db_user="$(jq -r --arg inst "$instance" '.[$inst].db_user' "$dep_file")"
+    # shellcheck source=/dev/null
+    source "$cred_file"
+
+    load_app_config "$app"
+    render_env_file "${APPS_DIR}/${app}.env.tmpl" "${target_dir}/.env" \
+        "$port" "$hostname" "$db_name" "$db_user" "$db_pass" "$app_secret" "$override_file"
+
+    if [[ "$reload" == "true" ]]; then
+        if [[ "$TEST_MODE" != "1" ]]; then
+            systemctl restart "preview@${instance}.service"
+        fi
+        wait_for_health "$port" "$HEALTH_PATH"
+        log_info "Updated .env and reloaded ${instance}."
+    else
+        log_info "Updated .env for ${instance} (reload skipped via --no-reload)."
+    fi
+    return 0
+}
+
+reload_app_instances() {
+    local app="$1"
+    local reload="${2:-true}"
+    local dep_file="${STATE_DIR}/deployments.json"
+    [[ -f "$dep_file" ]] || return 0
+
+    local prs
+    prs="$(jq -r --arg app "$app" 'to_entries[] | select(.value.app == $app) | .value.pr' "$dep_file")"
+    [[ -n "$prs" ]] || return 0
+
+    local pr
+    while IFS= read -r pr; do
+        [[ -n "$pr" ]] || continue
+        reapply_instance_env "$app" "$pr" "$reload" || true
+    done <<< "$prs"
+}
+
+read_env_value_from_input() {
+    local key="$1"
+    local val=""
+    if [[ -t 0 ]]; then
+        read -rsp "Value for ${key}: " val
+        echo "" >&2
+    else
+        local content
+        content="$(cat)"
+        content="${content%$'\n'}"
+        val="$content"
+    fi
+    printf '%s' "$val"
+}
+
+cmd_env() {
+    local action="${1:-}"
+    [[ -n "$action" ]] || { usage; exit 1; }
+    shift
+
+    case "$action" in
+        set)
+            local app="${1:-}"
+            local pr="${2:-}"
+            [[ -n "$app" && -n "$pr" ]] || { usage; exit 1; }
+            shift 2
+            validate_app_name "$app"
+            validate_pr_number "$pr"
+            load_app_config "$app"
+
+            local reload="true" force="false"
+            local -a pos=()
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --no-reload) reload="false" ;;
+                    --force)     force="true" ;;
+                    --)          shift; pos+=("$@"); break ;;
+                    --*)         die "Unknown option: $1" ;;
+                    *)           pos+=("$1") ;;
+                esac
+                shift
+            done
+
+            [[ "${#pos[@]}" -ge 1 && "${#pos[@]}" -le 2 ]] || { usage; exit 1; }
+
+            local key val has_val="false"
+            if [[ "${pos[0]}" == *=* ]]; then
+                [[ "${#pos[@]}" -eq 1 ]] || die "Unexpected extra argument after KEY=VALUE."
+                key="${pos[0]%%=*}"
+                val="${pos[0]#*=}"
+                has_val="true"
+            else
+                key="${pos[0]}"
+                if [[ "${#pos[@]}" -eq 2 ]]; then
+                    val="${pos[1]}"
+                    has_val="true"
+                fi
+            fi
+
+            validate_env_key "$key"
+            if is_protected_env_key "$key" && [[ "$force" != "true" ]]; then
+                die "Refusing to override protected key '${key}' (pass --force to override)."
+            fi
+
+            if [[ "$has_val" != "true" ]]; then
+                val="$(read_env_value_from_input "$key")"
+            fi
+
+            local formatted_line
+            formatted_line="$(format_env_line "$key" "$val")"
+
+            local instance override_file
+            instance="$(instance_name "$app" "$pr")"
+            override_file="$(env_override_file_for "$instance")"
+
+            acquire_lock
+            upsert_env_file "$override_file" "$key" "$formatted_line" 0600
+            log_info "Set ${key} for ${instance}."
+            if ! reapply_instance_env "$app" "$pr" "$reload"; then
+                log_info "Preview ${instance} is not currently deployed; override will apply on next deploy."
+            fi
+            ;;
+
+        unset)
+            local app="${1:-}"
+            local pr="${2:-}"
+            local key="${3:-}"
+            [[ -n "$app" && -n "$pr" && -n "$key" ]] || { usage; exit 1; }
+            shift 3
+            validate_app_name "$app"
+            validate_pr_number "$pr"
+            validate_env_key "$key"
+            load_app_config "$app"
+
+            local reload="true"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --no-reload) reload="false" ;;
+                    *) die "Unknown option: $1" ;;
+                esac
+                shift
+            done
+
+            local instance override_file
+            instance="$(instance_name "$app" "$pr")"
+            override_file="$(env_override_file_for "$instance")"
+
+            acquire_lock
+            if delete_env_key "$override_file" "$key" 0600; then
+                if [[ ! -s "$override_file" ]]; then
+                    rm -f "$override_file"
+                fi
+                log_info "Unset ${key} for ${instance}."
+                reapply_instance_env "$app" "$pr" "$reload" || true
+            else
+                die "Key '${key}' is not set in overrides for ${instance}."
+            fi
+            ;;
+
+        list)
+            local app="${1:-}"
+            local pr="${2:-}"
+            [[ -n "$app" && -n "$pr" ]] || { usage; exit 1; }
+            shift 2
+            validate_app_name "$app"
+            validate_pr_number "$pr"
+            load_app_config "$app"
+
+            local reveal="false"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --reveal) reveal="true" ;;
+                    *) die "Unknown option: $1" ;;
+                esac
+                shift
+            done
+
+            local instance override_file
+            instance="$(instance_name "$app" "$pr")"
+            override_file="$(env_override_file_for "$instance")"
+
+            if [[ ! -f "$override_file" || ! -s "$override_file" ]]; then
+                echo "No PR env overrides set for ${instance}."
+                return 0
+            fi
+            print_env_file "$override_file" "$reveal"
+            ;;
+
+        clear)
+            local app="${1:-}"
+            local pr="${2:-}"
+            [[ -n "$app" && -n "$pr" ]] || { usage; exit 1; }
+            shift 2
+            validate_app_name "$app"
+            validate_pr_number "$pr"
+            load_app_config "$app"
+
+            local reload="true"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --no-reload) reload="false" ;;
+                    *) die "Unknown option: $1" ;;
+                esac
+                shift
+            done
+
+            local instance override_file
+            instance="$(instance_name "$app" "$pr")"
+            override_file="$(env_override_file_for "$instance")"
+
+            acquire_lock
+            rm -f "$override_file"
+            log_info "Cleared all PR env overrides for ${instance}."
+            reapply_instance_env "$app" "$pr" "$reload" || true
+            ;;
+
+        set-app)
+            local app="${1:-}"
+            [[ -n "$app" ]] || { usage; exit 1; }
+            shift
+            validate_app_name "$app"
+            load_app_config "$app"
+
+            local reload="true" force="false"
+            local -a pos=()
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --no-reload) reload="false" ;;
+                    --force)     force="true" ;;
+                    --)          shift; pos+=("$@"); break ;;
+                    --*)         die "Unknown option: $1" ;;
+                    *)           pos+=("$1") ;;
+                esac
+                shift
+            done
+
+            [[ "${#pos[@]}" -ge 1 && "${#pos[@]}" -le 2 ]] || { usage; exit 1; }
+
+            local key val has_val="false"
+            if [[ "${pos[0]}" == *=* ]]; then
+                [[ "${#pos[@]}" -eq 1 ]] || die "Unexpected extra argument after KEY=VALUE."
+                key="${pos[0]%%=*}"
+                val="${pos[0]#*=}"
+                has_val="true"
+            else
+                key="${pos[0]}"
+                if [[ "${#pos[@]}" -eq 2 ]]; then
+                    val="${pos[1]}"
+                    has_val="true"
+                fi
+            fi
+
+            validate_env_key "$key"
+            if is_protected_env_key "$key" && [[ "$force" != "true" ]]; then
+                die "Refusing to modify protected key '${key}' in app template (pass --force to override)."
+            fi
+
+            if [[ "$has_val" != "true" ]]; then
+                val="$(read_env_value_from_input "$key")"
+            fi
+
+            local formatted_line
+            formatted_line="$(format_env_line "$key" "$val")"
+
+            acquire_lock
+            upsert_env_file "${APPS_DIR}/${app}.env.tmpl" "$key" "$formatted_line" 0640
+            log_info "Set ${key} in ${APPS_DIR}/${app}.env.tmpl."
+            reload_app_instances "$app" "$reload"
+            ;;
+
+        unset-app)
+            local app="${1:-}"
+            local key="${2:-}"
+            [[ -n "$app" && -n "$key" ]] || { usage; exit 1; }
+            shift 2
+            validate_app_name "$app"
+            validate_env_key "$key"
+            load_app_config "$app"
+
+            local reload="true"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --no-reload) reload="false" ;;
+                    *) die "Unknown option: $1" ;;
+                esac
+                shift
+            done
+
+            acquire_lock
+            if delete_env_key "${APPS_DIR}/${app}.env.tmpl" "$key" 0640; then
+                log_info "Removed ${key} from ${APPS_DIR}/${app}.env.tmpl."
+                reload_app_instances "$app" "$reload"
+            else
+                die "Key '${key}' is not set in ${APPS_DIR}/${app}.env.tmpl."
+            fi
+            ;;
+
+        list-app)
+            local app="${1:-}"
+            [[ -n "$app" ]] || { usage; exit 1; }
+            shift
+            validate_app_name "$app"
+            load_app_config "$app"
+
+            local reveal="false"
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --reveal) reveal="true" ;;
+                    *) die "Unknown option: $1" ;;
+                esac
+                shift
+            done
+
+            print_env_file "${APPS_DIR}/${app}.env.tmpl" "$reveal"
+            ;;
+
+        *)
+            usage
+            exit 1
+            ;;
+    esac
+}
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
@@ -687,6 +1222,7 @@ main() {
         status)  cmd_status "$@" ;;
         reap)    cmd_reap "$@" ;;
         add-app) cmd_add_app "$@" ;;
+        env)     cmd_env "$@" ;;
         *)       usage; exit 1 ;;
     esac
 }

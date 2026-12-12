@@ -83,7 +83,39 @@ sudo preview-ctl deploy <app> <pr> <source-dir> [--fresh]
 sudo preview-ctl destroy <app> <pr>
 sudo preview-ctl reap [days]
 sudo preview-ctl add-app <app>
+
+# Per-PR env overrides (stored in /var/lib/preview-deployer/<instance>.env.override)
+sudo preview-ctl env set <app> <pr> <KEY> [VALUE] [--no-reload] [--force]
+sudo preview-ctl env unset <app> <pr> <KEY> [--no-reload]
+sudo preview-ctl env list <app> <pr> [--reveal]
+sudo preview-ctl env clear <app> <pr> [--no-reload]
+
+# App-wide template env vars (edits /etc/preview-deployer/apps/<app>.env.tmpl)
+sudo preview-ctl env set-app <app> <KEY> [VALUE] [--no-reload] [--force]
+sudo preview-ctl env unset-app <app> <KEY> [--no-reload]
+sudo preview-ctl env list-app <app> [--reveal]
 ```
+
+## Managing Preview Environment Variables
+
+Runtime secrets stay on the Preview LXC (never in git or PR comments):
+
+- **New env var for a single PR** (e.g., testing a new AI feature on PR #42):
+  ```bash
+  # Prompts with hidden input so the secret isn't saved in shell history:
+  sudo preview-ctl env set web 42 GOOGLE_AI_STUDIO_TOKEN
+  ```
+  - Can be run **before** the first `!deploy` (applied on next deploy) or **after** (immediately re-renders `.env` and restarts `preview@web-pr-42.service` without rebuilding).
+  - Overrides persist across `!deploy` and `!deploy --fresh`, and are automatically removed on `!teardown`, PR close, or `reap`.
+  - Inspect keys with `sudo preview-ctl env list web 42` (masked by default; pass `--reveal` to show values).
+
+- **Promote an env var to all previews of an app**:
+  ```bash
+  sudo preview-ctl env set-app web GOOGLE_AI_STUDIO_TOKEN
+  ```
+  Updates `/etc/preview-deployer/apps/web.env.tmpl` in-place and reloads all active previews for that app (pass `--no-reload` to skip restarting).
+
+- **Build-time static env vars (optional)**: If your app inlines public/static vars during `pnpm run build` (e.g. SvelteKit `$env/static/public` or `VITE_*`), you can define an optional `PREVIEW_BUILD_ENV` secret in GitHub repository settings; [examples/workflows/preview.yaml](examples/workflows/preview.yaml) appends it to `.env` during the build step. Keep private runtime secrets on the LXC via `preview-ctl env` so they are never baked into CI artifacts.
 
 ## Security Notes
 

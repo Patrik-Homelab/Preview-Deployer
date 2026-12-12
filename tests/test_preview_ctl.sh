@@ -155,5 +155,82 @@ mv "$tmp_dep" "${TMP_ROOT}/state/deployments.json"
 [[ -d "${TMP_ROOT}/previews/web-pr-99" ]] || fail "Fresh deployment web-pr-99 was wrongly reaped"
 pass "reap destroys stale previews while preserving fresh ones"
 
+# 9. Env validation & protected keys
+assert_fails "invalid env key starting with digit" "$PREVIEW_CTL" env set web 99 123BAD val
+assert_fails "invalid env key with dash"           "$PREVIEW_CTL" env set web 99 BAD-KEY val
+assert_fails "protected key PORT"                  "$PREVIEW_CTL" env set web 99 PORT 9999
+assert_fails "protected key DATABASE_URL"          "$PREVIEW_CTL" env set web 99 DATABASE_URL mysql://evil
+assert_fails "newline in env value"                "$PREVIEW_CTL" env set web 99 GOOGLE_AI_STUDIO_TOKEN $'line1\nEVIL=1'
+pass "env set rejects invalid key names, protected keys, and multiline values"
+
+# 10. Pre-deploy PR env overrides (stdin + inline + special chars + in-place template override)
+printf '%s' 'AIzaSy-test_token:123' | "$PREVIEW_CTL" env set web 55 GOOGLE_AI_STUDIO_TOKEN >/dev/null
+"$PREVIEW_CTL" env set web 55 GEMINI_API_KEY=real-gemini-key >/dev/null
+"$PREVIEW_CTL" env set web 55 SPECIAL_SECRET 'hello $world & friends' >/dev/null
+"$PREVIEW_CTL" env set web 55 QUOTE_VAL "it's ok" >/dev/null
+
+override_55="${TMP_ROOT}/state/web-pr-55.env.override"
+[[ -f "$override_55" ]] || fail "Missing override file $override_55"
+assert_eq "600" "$(stat -c '%a' "$override_55")" "override file permissions"
+
+# List masks by default and reveals with --reveal
+list_masked="$("$PREVIEW_CTL" env list web 55)"
+echo "$list_masked" | grep -q '^GOOGLE_AI_STUDIO_TOKEN=\*\*\*\*\*\*\*\*$' || fail "env list did not mask value: $list_masked"
+list_revealed="$("$PREVIEW_CTL" env list web 55 --reveal)"
+echo "$list_revealed" | grep -q '^GOOGLE_AI_STUDIO_TOKEN=AIzaSy-test_token:123$' || fail "env list --reveal missing value: $list_revealed"
+
+# Deploy PR 55 (port 10001) and verify merged .env
+"$PREVIEW_CTL" deploy web 55 "${TMP_ROOT}/src-web" >/dev/null
+env_55="${TMP_ROOT}/previews/web-pr-55/.env"
+assert_eq "600" "$(stat -c '%a' "$env_55")" "merged .env permissions"
+grep -q '^GOOGLE_AI_STUDIO_TOKEN=AIzaSy-test_token:123$' "$env_55" || fail "Missing GOOGLE_AI_STUDIO_TOKEN in $env_55"
+grep -q '^GEMINI_API_KEY=real-gemini-key$' "$env_55" || fail "GEMINI_API_KEY was not overridden in $env_55"
+assert_eq "1" "$(grep -c '^GEMINI_API_KEY=' "$env_55")" "GEMINI_API_KEY must not be duplicated"
+grep -q "^SPECIAL_SECRET='hello \$world & friends'$" "$env_55" || fail "SPECIAL_SECRET not safely single-quoted in $env_55"
+grep -q '^QUOTE_VAL="it'\''s ok"$' "$env_55" || fail "QUOTE_VAL not safely double-quoted in $env_55"
+pass "Pre-deploy PR env overrides merge in-place without duplicates and quote safely"
+
+# 11. Redeploy with --fresh preserves PR overrides; post-deploy set/unset/clear live-updates .env
+"$PREVIEW_CTL" deploy web 55 "${TMP_ROOT}/src-web" --fresh >/dev/null
+grep -q '^GOOGLE_AI_STUDIO_TOKEN=AIzaSy-test_token:123$' "$env_55" || fail "PR override lost after --fresh deploy"
+
+"$PREVIEW_CTL" env set web 55 GOOGLE_AI_STUDIO_TOKEN=rotated-token >/dev/null
+grep -q '^GOOGLE_AI_STUDIO_TOKEN=rotated-token$' "$env_55" || fail "Post-deploy env set did not update .env"
+assert_eq "600" "$(stat -c '%a' "$env_55")" ".env permissions after live update"
+
+"$PREVIEW_CTL" env unset web 55 GEMINI_API_KEY >/dev/null
+grep -q '^GEMINI_API_KEY=disabled-in-preview$' "$env_55" || fail "env unset did not restore template default"
+
+"$PREVIEW_CTL" env clear web 55 >/dev/null
+[[ ! -f "$override_55" ]] || fail "env clear did not remove override file"
+if grep -q '^GOOGLE_AI_STUDIO_TOKEN=' "$env_55"; then
+    fail "env clear did not remove GOOGLE_AI_STUDIO_TOKEN from .env"
+fi
+pass "Post-deploy env set/unset/clear live-update .env and --fresh preserves overrides"
+
+# 12. App-wide set-app / unset-app / list-app reload active previews and respect PR overrides
+"$PREVIEW_CTL" env set web 55 SHARED_AI_MODEL=pr55-override >/dev/null
+"$PREVIEW_CTL" env set-app web SHARED_AI_MODEL=gemini-2.5-flash >/dev/null
+assert_eq "640" "$(stat -c '%a' "${TMP_ROOT}/apps/web.env.tmpl")" "app template permissions after set-app"
+
+env_99="${TMP_ROOT}/previews/web-pr-99/.env"
+grep -q '^SHARED_AI_MODEL=gemini-2.5-flash$' "$env_99" || fail "set-app did not reload active preview web-pr-99"
+grep -q '^SHARED_AI_MODEL=pr55-override$' "$env_55" || fail "set-app clobbered PR-specific override on web-pr-55"
+
+"$PREVIEW_CTL" env list-app web | grep -q '^SHARED_AI_MODEL=\*\*\*\*\*\*\*\*$' || fail "list-app did not mask value"
+"$PREVIEW_CTL" env list-app web --reveal | grep -q '^SHARED_AI_MODEL=gemini-2.5-flash$' || fail "list-app --reveal missing value"
+
+"$PREVIEW_CTL" env unset-app web SHARED_AI_MODEL >/dev/null
+if grep -q '^SHARED_AI_MODEL=' "$env_99"; then
+    fail "unset-app did not remove SHARED_AI_MODEL from web-pr-99"
+fi
+grep -q '^SHARED_AI_MODEL=pr55-override$' "$env_55" || fail "unset-app removed PR override on web-pr-55"
+pass "set-app/unset-app/list-app update template, reload active previews, and preserve PR overrides"
+
+# 13. Destroy cleans up PR env override file
+"$PREVIEW_CTL" destroy web 55 >/dev/null
+[[ ! -f "$override_55" ]] || fail "destroy did not remove PR override file $override_55"
+pass "destroy removes PR env override file"
+
 echo ""
 echo "All preview-ctl tests passed!"

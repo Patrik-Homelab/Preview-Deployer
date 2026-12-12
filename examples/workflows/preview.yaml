@@ -85,9 +85,16 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies & build
+        env:
+          PREVIEW_BUILD_ENV: ${{ secrets.PREVIEW_BUILD_ENV }}
         run: |
           pnpm install --frozen-lockfile
           if [[ -f .env.example ]]; then cp .env.example .env; fi
+          if [[ -n "${PREVIEW_BUILD_ENV:-}" ]]; then
+            # Optional build-time vars (e.g. PUBLIC_* / VITE_* for $env/static/*).
+            # Keep private runtime secrets on the LXC via `preview-ctl env` instead.
+            printf '\n%s\n' "$PREVIEW_BUILD_ENV" >> .env
+          fi
           pnpm run build
 
       - name: Upload built bundle
