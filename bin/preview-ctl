@@ -468,11 +468,20 @@ render_nginx_site() {
     auth_basic_user_file ${htpasswd_file};"
     fi
 
+    local extra_locations=""
+    local app_nginx_tmpl="${APPS_DIR}/${app}.nginx.tmpl"
+    if [[ -f "$app_nginx_tmpl" ]]; then
+        extra_locations="$(<"$app_nginx_tmpl")"
+        extra_locations="${extra_locations//\{\{HOSTNAME\}\}/$hostname}"
+        extra_locations="${extra_locations//\{\{PORT\}\}/$port}"
+    fi
+
     local content
     content="$(<"$tmpl")"
     content="${content//\{\{HOSTNAME\}\}/$hostname}"
     content="${content//\{\{PORT\}\}/$port}"
     content="${content//\{\{AUTH_BLOCK\}\}/$auth_block}"
+    content="${content//\{\{EXTRA_LOCATIONS\}\}/$extra_locations}"
 
     local out_file="${NGINX_PREVIEWS_DIR}/${instance}.conf"
     local backup_file=""

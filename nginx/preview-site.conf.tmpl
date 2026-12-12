@@ -7,6 +7,8 @@ server {
 
     client_max_body_size 100m;
 
+{{EXTRA_LOCATIONS}}
+
     location / {
         proxy_pass http://127.0.0.1:{{PORT}};
         proxy_http_version 1.1;

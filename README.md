@@ -42,6 +42,8 @@ Bootstrap scripts and lifecycle tooling to turn a Debian 12/13+ LXC into an isol
    sudo chmod 0640 /etc/preview-deployer/apps/*
    ```
 
+   *(Optional)* Add custom Nginx `location` blocks (e.g., SSE streaming for `nowplaying`) by placing an `<app>.nginx.tmpl` file in `/etc/preview-deployer/apps/` (supports `{{PORT}}` and `{{HOSTNAME}}`; see [examples/apps/nowplaying.nginx.tmpl](examples/apps/nowplaying.nginx.tmpl)).
+
    If an app has `BASIC_AUTH="true"` (like `issx`), create its `htpasswd` file:
 
    ```bash

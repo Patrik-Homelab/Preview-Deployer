@@ -232,5 +232,25 @@ pass "set-app/unset-app/list-app update template, reload active previews, and pr
 [[ ! -f "$override_55" ]] || fail "destroy did not remove PR override file $override_55"
 pass "destroy removes PR env override file"
 
+# 14. Per-app Nginx extra locations (<app>.nginx.tmpl)
+cp "${REPO_DIR}/examples/apps/nowplaying.conf" "${TMP_ROOT}/apps/nowplaying.conf"
+cp "${REPO_DIR}/examples/apps/nowplaying.env.tmpl" "${TMP_ROOT}/apps/nowplaying.env.tmpl"
+cp "${REPO_DIR}/examples/apps/nowplaying.nginx.tmpl" "${TMP_ROOT}/apps/nowplaying.nginx.tmpl"
+mkdir -p "${TMP_ROOT}/src-nowplaying"
+echo "console.log('ok')" > "${TMP_ROOT}/src-nowplaying/index.js"
+
+"$PREVIEW_CTL" deploy nowplaying 2 "${TMP_ROOT}/src-nowplaying" >/dev/null
+nginx_np="${TMP_ROOT}/nginx-previews/nowplaying-pr-2.conf"
+grep -Fq 'location ~ ^/api/widget/.+/now-playing$' "$nginx_np" || fail "Missing custom SSE location in $nginx_np"
+grep -q 'proxy_pass http://127.0.0.1:10001;' "$nginx_np" || fail "PORT not substituted in custom location in $nginx_np"
+grep -q 'proxy_buffering off;' "$nginx_np" || fail "Missing proxy_buffering off in $nginx_np"
+if grep -q '{{' "$nginx_np"; then
+    fail "Unresolved template placeholders in $nginx_np"
+fi
+if grep -q '{{' "${TMP_ROOT}/nginx-previews/web-pr-99.conf"; then
+    fail "Unresolved template placeholders in web-pr-99.conf"
+fi
+pass "Per-app <app>.nginx.tmpl injects custom locations and substitutes placeholders"
+
 echo ""
 echo "All preview-ctl tests passed!"
